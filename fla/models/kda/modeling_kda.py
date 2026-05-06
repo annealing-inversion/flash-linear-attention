@@ -72,6 +72,8 @@ class KDABlock(GradientCheckpointingLayer):
                 conv_size=config.conv_size,
                 norm_eps=config.norm_eps,
                 layer_idx=layer_idx,
+                deferral_mode=config.kda_deferral_mode,
+                deferral_layers=tuple(config.kda_deferral_layers) if config.kda_deferral_layers is not None else None,
             )
         self.mlp_norm = (RMSNorm if config.fuse_norm else nn.RMSNorm)(config.hidden_size, eps=config.norm_eps)
         self.mlp = KDAMLP(
@@ -101,6 +103,10 @@ class KDABlock(GradientCheckpointingLayer):
             output_attentions=output_attentions,
             **kwargs,
         )
+        deferred_correction = None
+        if isinstance(attentions, dict):
+            deferred_correction = attentions.get("kda_deferred_correction")
+            attentions = None
         if self.config.fuse_norm:
             hidden_states, residual = self.mlp_norm(hidden_states, residual, True)
         else:
@@ -109,6 +115,8 @@ class KDABlock(GradientCheckpointingLayer):
             hidden_states = self.mlp_norm(hidden_states)
         hidden_states = self.mlp(hidden_states, **kwargs)
         hidden_states = residual + hidden_states
+        if deferred_correction is not None:
+            hidden_states = hidden_states + deferred_correction
 
         outputs = (hidden_states, attentions, past_key_values)
 

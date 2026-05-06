@@ -96,6 +96,8 @@ class KimiDeltaAttention(nn.Module):
         conv_bias: bool = False,
         layer_idx: int = None,
         norm_eps: float = 1e-5,
+        deferral_mode: str = "baseline",
+        deferral_layers: tuple[int, ...] | None = None,
         **kwargs,
     ) -> KimiDeltaAttention:
         super().__init__()
@@ -120,6 +122,8 @@ class KimiDeltaAttention(nn.Module):
         self.key_dim = int(self.num_heads * self.head_k_dim)
         self.value_dim = int(self.num_v_heads * self.head_v_dim)
         self.layer_idx = layer_idx
+        self.deferral_mode = deferral_mode
+        self.deferral_layers = tuple(deferral_layers) if deferral_layers is not None else None
 
         # Consistency check: Ensure expand_v produces integer values
         if not math.isclose(self.num_v_heads * self.head_dim * expand_v, self.value_dim, rel_tol=1e-5):
@@ -190,6 +194,28 @@ class KimiDeltaAttention(nn.Module):
         )
         self.o_norm = FusedRMSNormGated(self.head_v_dim, activation="sigmoid", eps=norm_eps)
         self.o_proj = nn.Linear(self.value_dim, hidden_size, bias=False)
+
+    def _deferral_enabled(self) -> bool:
+        if self.deferral_mode != "defer_seq":
+            return False
+        if self.deferral_layers is None:
+            return True
+        return self.layer_idx in self.deferral_layers
+
+    def _compute_new_only_output(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        beta: torch.Tensor,
+    ) -> torch.Tensor:
+        q = F.normalize(q.float(), p=2, dim=-1) * (self.head_k_dim ** -0.5)
+        k = F.normalize(k.float(), p=2, dim=-1)
+        qk = (q * k).sum(dim=-1)
+        if self.num_v_heads != self.num_heads:
+            qk = qk.repeat_interleave(self.num_v_heads // self.num_heads, dim=2)
+        o_new = (beta.float() * qk)[..., None] * v.float()
+        return o_new.to(v.dtype)
 
     def forward(
         self,
@@ -303,10 +329,26 @@ class KimiDeltaAttention(nn.Module):
             offset=q_len,
         )
 
-        o = self.o_norm(o, rearrange(self.g_proj(hidden_states), "... (h d) -> ... h d", d=self.head_v_dim))
-        o = rearrange(o, "b t h d -> b t (h d)")
-        o = self.o_proj(o)
-        if attention_mask is not None:
-            o = pad_input(o.squeeze(0), indices, batch_size, q_len)
+        gate = rearrange(self.g_proj(hidden_states), "... (h d) -> ... h d", d=self.head_v_dim)
+        o_full = self.o_norm(o, gate)
+        o_full = rearrange(o_full, "b t h d -> b t (h d)")
+        o_full = self.o_proj(o_full)
 
-        return o, None, past_key_values
+        deferral_outputs = None
+        if self._deferral_enabled():
+            o_new = self._compute_new_only_output(q=q, k=k, v=v, beta=beta)
+            o_fast = self.o_norm(o_new, gate)
+            o_fast = rearrange(o_fast, "b t h d -> b t (h d)")
+            o_fast = self.o_proj(o_fast)
+            deferral_outputs = {
+                "kda_deferred_correction": o_full - o_fast,
+            }
+            o_full = o_fast
+
+        if attention_mask is not None:
+            o_full = pad_input(o_full.squeeze(0), indices, batch_size, q_len)
+            if deferral_outputs is not None:
+                correction = deferral_outputs["kda_deferred_correction"]
+                deferral_outputs["kda_deferred_correction"] = pad_input(correction.squeeze(0), indices, batch_size, q_len)
+
+        return o_full, deferral_outputs, past_key_values

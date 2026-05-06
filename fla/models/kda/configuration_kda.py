@@ -43,6 +43,9 @@ class KDAConfig(PretrainedConfig):
         fuse_cross_entropy: bool = True,
         use_l2warp: bool = False,
         vocab_size: int = 32000,
+        kda_deferral_mode: str = "baseline",
+        kda_deferral_inject_pos: str = "post_mlp",
+        kda_deferral_layers: list[int] | None = None,
         **kwargs,
     ):
         self.attn_mode = attn_mode
@@ -69,6 +72,17 @@ class KDAConfig(PretrainedConfig):
         self.fuse_cross_entropy = fuse_cross_entropy
         self.use_l2warp = use_l2warp
         self.vocab_size = vocab_size
+        if kda_deferral_mode not in {"baseline", "defer_seq"}:
+            raise ValueError(
+                f"Unsupported `kda_deferral_mode`: {kda_deferral_mode}. Expected one of ['baseline', 'defer_seq']."
+            )
+        if kda_deferral_inject_pos != "post_mlp":
+            raise ValueError(
+                f"Unsupported `kda_deferral_inject_pos`: {kda_deferral_inject_pos}. Only 'post_mlp' is supported."
+            )
+        self.kda_deferral_mode = kda_deferral_mode
+        self.kda_deferral_inject_pos = kda_deferral_inject_pos
+        self.kda_deferral_layers = kda_deferral_layers
         self.allow_neg_eigval = allow_neg_eigval
         self.safe_gate = safe_gate
         self.lower_bound = lower_bound
